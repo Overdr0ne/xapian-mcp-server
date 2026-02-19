@@ -53,6 +53,14 @@ XAPIAN_BOOLEAN_PREFIXES = _parse_prefix_map(
 XAPIAN_PREFIXES = _parse_prefix_map(
     os.environ.get('XAPIAN_PREFIXES', ''))
 
+# Optional: value slot number containing a sortable date (xapian.sortable_serialise float)
+_slot_env = os.environ.get('XAPIAN_SORT_VALUE_SLOT')
+XAPIAN_SORT_VALUE_SLOT = int(_slot_env) if _slot_env is not None else None
+
+# Optional: field name in the data blob whose value is a Unix timestamp (e.g. "fmtime" for Recoll)
+# Recoll stores it as "0<timestamp>" (leading zero), so we strip a leading "0" if present.
+XAPIAN_DATE_FIELD = os.environ.get('XAPIAN_DATE_FIELD')
+
 # Initialize database connection
 db = None
 try:
@@ -69,6 +77,29 @@ def decode(val):
     if isinstance(val, bytes):
         return val.decode('utf-8', errors='replace')
     return val
+
+
+def _parse_data_blob(data):
+    """Parse a key=value data blob into a dict."""
+    result = {}
+    for line in data.splitlines():
+        if '=' in line:
+            k, _, v = line.partition('=')
+            result[k] = v
+    return result
+
+
+def _extract_timestamp(data, field):
+    """Extract a Unix timestamp from a data blob field. Returns None if not found."""
+    fields = _parse_data_blob(data)
+    val = fields.get(field)
+    if val is None:
+        return None
+    val = val.lstrip('0') or '0'  # Recoll prefixes timestamps with '0'
+    try:
+        return int(val)
+    except ValueError:
+        return None
 
 
 def make_query_parser():
@@ -161,6 +192,12 @@ async def handle_list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "Results offset for pagination (default: 0)",
                         "default": 0,
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "description": "Sort order: 'relevance' (default), 'date_desc' (newest first), 'date_asc' (oldest first). Requires XAPIAN_SORT_VALUE_SLOT or XAPIAN_DATE_FIELD to be configured.",
+                        "enum": ["relevance", "date_desc", "date_asc"],
+                        "default": "relevance",
                     },
                 },
                 "required": ["query"],
@@ -275,6 +312,7 @@ def handle_search(arguments):
     query_str = arguments["query"]
     max_results = min(arguments.get("max_results", 20), 1000)
     offset = arguments.get("offset", 0)
+    sort_by = arguments.get("sort_by", "relevance")
 
     qp = make_query_parser()
 
@@ -285,16 +323,45 @@ def handle_search(arguments):
 
     enquire = xapian.Enquire(db)
     enquire.set_query(query)
-    mset = enquire.get_mset(offset, max_results)
 
-    results = [format_match(m) for m in mset]
+    if sort_by in ("date_asc", "date_desc"):
+        descending = (sort_by == "date_desc")
+        if XAPIAN_SORT_VALUE_SLOT is not None:
+            # Native Xapian value-slot sort (fast, globally correct)
+            enquire.set_sort_by_value(XAPIAN_SORT_VALUE_SLOT, descending)
+            mset = enquire.get_mset(offset, max_results)
+            results = [format_match(m) for m in mset]
+            total = mset.get_matches_estimated()
+        elif XAPIAN_DATE_FIELD:
+            # Post-processing sort: fetch all matches, sort by parsed field, page
+            mset = enquire.get_mset(0, min(db.get_doccount(), 5000))
+            total = mset.get_matches_estimated()
+
+            def _ts(m):
+                data = decode(m.document.get_data())
+                ts = _extract_timestamp(data, XAPIAN_DATE_FIELD)
+                return ts if ts is not None else 0
+
+            sorted_matches = sorted(mset, key=_ts, reverse=descending)
+            page = sorted_matches[offset:offset + max_results]
+            results = [format_match(m) for m in page]
+        else:
+            return error_response(
+                "sort_by='date_*' requires XAPIAN_SORT_VALUE_SLOT or XAPIAN_DATE_FIELD "
+                "to be configured in the server environment."
+            )
+    else:
+        mset = enquire.get_mset(offset, max_results)
+        results = [format_match(m) for m in mset]
+        total = mset.get_matches_estimated()
 
     response = {
         "query": query_str,
         "parsed_query": str(query),
-        "total_matches_estimated": mset.get_matches_estimated(),
+        "total_matches_estimated": total,
         "offset": offset,
         "returned": len(results),
+        "sort_by": sort_by,
         "results": results,
     }
 
