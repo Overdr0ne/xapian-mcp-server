@@ -27,6 +27,32 @@ if not XAPIAN_DB_PATH:
 
 XAPIAN_DB_PATH = os.path.expanduser(XAPIAN_DB_PATH)
 
+
+def _parse_prefix_map(env_val):
+    """Parse 'fieldname:PREFIX,...' env var into a list of (fieldname, PREFIX) pairs."""
+    pairs = []
+    for entry in env_val.split(','):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ':' in entry:
+            name, prefix = entry.split(':', 1)
+            pairs.append((name.strip(), prefix.strip()))
+        else:
+            pairs.append((entry.lower(), entry))
+    return pairs
+
+
+# Boolean prefixes: field values used as filters, not ranked (e.g. date:D, type:T)
+# Format: "fieldname:PREFIX,..." e.g. "date:D,type:T,id:Q"
+XAPIAN_BOOLEAN_PREFIXES = _parse_prefix_map(
+    os.environ.get('XAPIAN_BOOLEAN_PREFIXES', ''))
+
+# Non-boolean prefixes: field values contribute to relevance ranking (e.g. title:S)
+# Format: "fieldname:PREFIX,..." e.g. "title:S,author:A"
+XAPIAN_PREFIXES = _parse_prefix_map(
+    os.environ.get('XAPIAN_PREFIXES', ''))
+
 # Initialize database connection
 db = None
 try:
@@ -55,6 +81,10 @@ def make_query_parser():
             qp.set_stemming_strategy(xapian.QueryParser.STEM_SOME)
         except xapian.InvalidArgumentError:
             pass  # invalid stemmer language, skip
+    for fieldname, prefix in XAPIAN_BOOLEAN_PREFIXES:
+        qp.add_boolean_prefix(fieldname, prefix)
+    for fieldname, prefix in XAPIAN_PREFIXES:
+        qp.add_prefix(fieldname, prefix)
     return qp
 
 
@@ -106,13 +136,15 @@ async def handle_list_tools() -> list[Tool]:
             - Phrases: "exact phrase"
             - Wildcards: prefix*
             - Love/hate: +required -excluded
-            - Field prefixes: prefix:term (if database uses prefixed terms)
+            - Field prefixes: fieldname:value (configured via XAPIAN_BOOLEAN_PREFIXES / XAPIAN_PREFIXES)
 
             Examples:
             - "todo" - simple keyword search
             - "todo AND blog" - boolean search
             - '"exact phrase"' - phrase search
-            - "prefix*" - wildcard search""",
+            - "prefix*" - wildcard search
+            - "notes date:20251215" - filter by field value (if date boolean prefix is configured)
+            - "report type:text/plain" - filter by field value (if type boolean prefix is configured)""",
             inputSchema={
                 "type": "object",
                 "properties": {
